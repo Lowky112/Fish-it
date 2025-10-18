@@ -1,0 +1,338 @@
+-- GameServer.lua
+-- Server-side: inventory, catching, selling, auto-fish buff, admin commands
+-- Gunakan hanya di game-mu sendiri.
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local ServerStorage = game:GetService("ServerStorage")
+local RunService = game:GetService("RunService")
+local TeleportService = game:GetService("TeleportService")
+
+-- RemoteEvents (harus ada di ReplicatedStorage.RemoteEvents)
+local RE_FOLDER = ReplicatedStorage:WaitForChild("RemoteEvents")
+local AttemptCatch = RE_FOLDER:WaitForChild("AttemptCatch")
+local SellAll = RE_FOLDER:WaitForChild("SellAll")
+local ToggleAutoFish = RE_FOLDER:WaitForChild("ToggleAutoFish")
+local AdminCommand = RE_FOLDER:WaitForChild("AdminCommand")
+
+-- Configurable values
+local CATCH_BASE_COOLDOWN = 1.0        -- cooldown normal (detik)
+local CATCH_BASE_CHANCE = 0.5          -- base chance untuk menangkap
+local AUTO_FISH_COOLDOWN = 0.2         -- cooldown saat AutoFish aktif
+local AUTO_FISH_STAMINA_COST_PER_SEC = 8 -- stamina drain per detik saat AutoFish aktif
+local MAX_AUTO_FISH_DURATION = 30      -- maksimal durasi AutoFish per aktivasi (detik)
+local SELL_PRICING = {                 -- harga per tipe ikan (contoh)
+    ["CommonFish"] = 5,
+    ["UncommonFish"] = 12,
+    ["RareFish"] = 50,
+    ["LegendaryFish"] = 200,
+}
+
+-- Admins: bisa berupa UserId list, atau atur group check
+local ADMIN_USERIDS = {
+    [12345678] = true, -- Ganti ke UserId adminmu
+    -- tambahkan id lain
+}
+local ADMIN_GROUP_ID = nil -- contoh: set nil jika tidak gunakan group auth
+local ADMIN_MIN_RANK = 255 -- gunakan jika ADMIN_GROUP_ID bukan nil
+
+-- storage: per player state (stamina, lastCatch, inventory, autoFish state)
+local playerState = {} -- [userId] = { lastCatch = 0, autoFish = {enabled, startedAt, endAt}, stamina = number, inventory = {fishType->count}, godmode = bool }
+
+-- Helpers -------------------------------------------------------------------
+local function ensureState(player)
+    local id = player.UserId
+    if not playerState[id] then
+        playerState[id] = {
+            lastCatch = 0,
+            autoFish = { enabled = false, startedAt = 0, endAt = 0 },
+            stamina = 100,
+            inventory = {}, -- dictionary fishType -> Int
+            godmode = false,
+        }
+    end
+    return playerState[id]
+end
+
+local function isAdmin(player)
+    if not player then return false end
+    if ADMIN_USERIDS[player.UserId] then return true end
+    if ADMIN_GROUP_ID then
+        local rank = player:GetRankInGroup(ADMIN_GROUP_ID)
+        if rank >= ADMIN_MIN_RANK then return true end
+    end
+    return false
+end
+
+local function addFishToInventory(player, fishType, amount)
+    if not fishType or amount <= 0 then return end
+    local st = ensureState(player)
+    st.inventory[fishType] = (st.inventory[fishType] or 0) + math.floor(amount)
+end
+
+local function sellAllInventory(player)
+    local st = ensureState(player)
+    local total = 0
+    for fishType, count in pairs(st.inventory) do
+        local price = SELL_PRICING[fishType] or 1 -- fallback price
+        total = total + (price * count)
+        st.inventory[fishType] = 0
+    end
+    -- give coins to player leaderstats
+    if player and player:FindFirstChild("leaderstats") and player.leaderstats:FindFirstChild("Coins") then
+        player.leaderstats.Coins.Value = player.leaderstats.Coins.Value + total
+    end
+    return total
+end
+
+-- Catch logic: server-authoritative ------------------------------------------------
+local function canAttemptCatch(player)
+    local st = ensureState(player)
+    local now = tick()
+    local cooldown = CATCH_BASE_COOLDOWN
+    if st.autoFish.enabled then
+        cooldown = AUTO_FISH_COOLDOWN
+    end
+    if now - st.lastCatch < cooldown then
+        return false, "Cooldown"
+    end
+    -- example sanity: require character HRP and not moving impossibly fast
+    local char = player.Character
+    if not char then return false, "NoCharacter" end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false, "NoHRP" end
+    -- optionally check velocity
+    if hrp.AssemblyLinearVelocity.Magnitude > 300 and not st.godmode then
+        return false, "MovementSuspicious"
+    end
+    return true
+end
+
+local function calculateCatch(player)
+    local st = ensureState(player)
+    local chance = CATCH_BASE_CHANCE
+    -- factor in upgrades (leaderstats RodQuality contoh)
+    if player:FindFirstChild("leaderstats") and player.leaderstats:FindFirstChild("RodQuality") then
+        local q = player.leaderstats.RodQuality.Value
+        chance = math.min(0.99, chance + (q * 0.04))
+    end
+    if st.autoFish.enabled then
+        -- AutoFish gives higher chance — but we keep it balanced
+        chance = math.min(0.99, chance + 0.25)
+    end
+    local roll = math.random()
+    return roll <= chance, chance
+end
+
+-- Example fish selection: menentukan jenis ikan yang dapat ditangkap
+local function pickFishType(player)
+    -- sederhana: probabilitas based sample
+    local r = math.random()
+    if r < 0.60 then
+        return "CommonFish"
+    elseif r < 0.88 then
+        return "UncommonFish"
+    elseif r < 0.98 then
+        return "RareFish"
+    else
+        return "LegendaryFish"
+    end
+end
+
+-- AttemptCatch handler (server event)
+AttemptCatch.OnServerEvent:Connect(function(player, optionalTargetId)
+    -- optionalTargetId: bisa string ikan id, tapi untuk contoh kita tidak gunakan physical fish
+    local st = ensureState(player)
+    local ok, reason = canAttemptCatch(player)
+    if not ok then
+        -- Feedback via RemoteEvent: we'll use a simple notify pattern (here FireClient via SellAll or other)
+        -- Simpan hasil di playerState atau print (client UI juga akan request server messages)
+        -- For simplicity, send a Bindable Event via ReplicatedStorage? We'll instead call a custom RemoteEvent pattern:
+        -- We'll reuse AttemptCatch: but better to create a CatchResult event. For brevity, tell via player:Kick? No. We'll use a simple warning print + return.
+        -- But we want to notify client — create transient RemoteEvent? Simpler: we will use a second RemoteEvent called "CatchResult" expected clientside.
+        local catchResult = RE_FOLDER:FindFirstChild("CatchResult")
+        if catchResult then
+            catchResult:FireClient(player, false, reason, 0)
+        end
+        return
+    end
+
+    -- mark lastCatch
+    st.lastCatch = tick()
+
+    -- if AutoFish active, consume stamina per attempt (also consumed per second in heartbeat)
+    if st.autoFish.enabled then
+        st.stamina = math.max(0, st.stamina - 1) -- small immediate cost
+        if st.stamina <= 0 then
+            st.autoFish.enabled = false
+            -- optional notify client later
+        end
+    end
+
+    local success, chance = calculateCatch(player)
+    if success then
+        local fishType = pickFishType(player)
+        addFishToInventory(player, fishType, 1)
+        local catchResult = RE_FOLDER:FindFirstChild("CatchResult")
+        if catchResult then
+            catchResult:FireClient(player, true, "Caught", fishType, chance)
+        end
+    else
+        local catchResult = RE_FOLDER:FindFirstChild("CatchResult")
+        if catchResult then
+            catchResult:FireClient(player, false, "Missed", nil, chance)
+        end
+    end
+end)
+
+-- SellAll handler
+SellAll.OnServerEvent:Connect(function(player)
+    -- optional: only allow selling if near SellZone (validate)
+    local sellZone = workspace:FindFirstChild("SellZone")
+    if sellZone and sellZone:IsA("BasePart") then
+        local char = player.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if not hrp or (hrp.Position - sellZone.Position).Magnitude > 50 then
+            -- too far; deny
+            local catchResult = RE_FOLDER:FindFirstChild("CatchResult")
+            if catchResult then
+                catchResult:FireClient(player, false, "TooFarFromSellZone", 0)
+            end
+            return
+        end
+    end
+
+    local total = sellAllInventory(player)
+    local catchResult = RE_FOLDER:FindFirstChild("CatchResult")
+    if catchResult then
+        catchResult:FireClient(player, true, "Sold", total)
+    end
+end)
+
+-- ToggleAutoFish handler (player requests toggle)
+ToggleAutoFish.OnServerEvent:Connect(function(player, enable)
+    if typeof(enable) ~= "boolean" then return end
+    local st = ensureState(player)
+    local now = tick()
+    if enable then
+        -- require enough stamina and ensure cooldown / limit duration
+        if st.stamina < 15 then
+            local catchResult = RE_FOLDER:FindFirstChild("CatchResult")
+            if catchResult then catchResult:FireClient(player, false, "NotEnoughStamina", st.stamina) end
+            return
+        end
+        st.autoFish.enabled = true
+        st.autoFish.startedAt = now
+        st.autoFish.endAt = now + MAX_AUTO_FISH_DURATION
+    else
+        st.autoFish.enabled = false
+    end
+end)
+
+-- Heartbeat: manage stamina drain & autoFish expiration
+RunService.Heartbeat:Connect(function(dt)
+    for _, player in pairs(Players:GetPlayers()) do
+        local st = playerState[player.UserId]
+        if not st then continue end
+        -- stamina regen when not auto-fishing
+        if st.autoFish.enabled then
+            st.stamina = math.max(0, st.stamina - (AUTO_FISH_STAMINA_COST_PER_SEC * dt))
+            if st.stamina <= 0 or tick() >= st.autoFish.endAt then
+                st.autoFish.enabled = false
+            end
+        else
+            st.stamina = math.min(100, st.stamina + (10 * dt))
+        end
+    end
+end)
+
+-- AdminCommand handler: AdminCommand expects table {action=string, target=UserId or name, params={}}
+-- Supported actions: "TeleportToSellZone", "SpawnFish", "GiveCoins", "Kick", "ToggleGod", "SetAutoFishFor"
+AdminCommand.OnServerEvent:Connect(function(player, commandTable)
+    if not isAdmin(player) then
+        return
+    end
+    if type(commandTable) ~= "table" or type(commandTable.action) ~= "string" then return end
+    local action = commandTable.action
+    local target = commandTable.target
+    local params = commandTable.params or {}
+
+    local function findPlayerByIdOrName(x)
+        if type(x) == "number" then
+            return Players:GetPlayerByUserId(x)
+        elseif type(x) == "string" then
+            return Players:FindFirstChild(x) or Players:GetPlayers() and (table.find(Players:GetPlayers(), function(p) return p.Name == x end) and Players[x])
+        end
+        return nil
+    end
+
+    if action == "TeleportToSellZone" then
+        local targetPlayer = findPlayerByIdOrName(target) or player
+        local sellZone = workspace:FindFirstChild("SellZone")
+        if targetPlayer and sellZone and targetPlayer.Character and targetPlayer.Character:FindFirstChild("HumanoidRootPart") then
+            targetPlayer.Character.HumanoidRootPart.CFrame = sellZone.CFrame + Vector3.new(0,3,0)
+        end
+    elseif action == "SpawnFish" then
+        -- spawn model from ServerStorage.FishModels if exists
+        local modelName = params.modelName
+        local mountPos = params.position or player.Character and player.Character:FindFirstChild("HumanoidRootPart") and player.Character.HumanoidRootPart.Position + Vector3.new(0,0,-10)
+        if modelName and ServerStorage:FindFirstChild("FishModels") and ServerStorage.FishModels:FindFirstChild(modelName) and mountPos then
+            local template = ServerStorage.FishModels[modelName]
+            local clone = template:Clone()
+            clone.Parent = workspace:FindFirstChild("FishFolder") or workspace
+            if clone.PrimaryPart then
+                clone:SetPrimaryPartCFrame(CFrame.new(mountPos))
+            end
+        end
+    elseif action == "GiveCoins" then
+        local amount = tonumber(params.amount) or 0
+        local targetPlayer = findPlayerByIdOrName(target) or player
+        if targetPlayer and targetPlayer:FindFirstChild("leaderstats") and targetPlayer.leaderstats:FindFirstChild("Coins") then
+            targetPlayer.leaderstats.Coins.Value = targetPlayer.leaderstats.Coins.Value + amount
+        end
+    elseif action == "Kick" then
+        local reason = params.reason or "Kicked by admin"
+        local targetPlayer = findPlayerByIdOrName(target)
+        if targetPlayer then
+            targetPlayer:Kick(reason)
+        end
+    elseif action == "ToggleGod" then
+        local targetPlayer = findPlayerByIdOrName(target) or player
+        local st = ensureState(targetPlayer)
+        st.godmode = not st.godmode
+    elseif action == "SetAutoFishFor" then
+        local targetPlayer = findPlayerByIdOrName(target) or player
+        local enable = params.enable == true
+        local st = ensureState(targetPlayer)
+        if enable then
+            st.autoFish.enabled = true
+            st.autoFish.startedAt = tick()
+            st.autoFish.endAt = tick() + MAX_AUTO_FISH_DURATION
+        else
+            st.autoFish.enabled = false
+        end
+    end
+end)
+
+-- Player added: setup leaderstats basic for demo
+Players.PlayerAdded:Connect(function(player)
+    ensureState(player)
+    -- leaderstats
+    local ls = Instance.new("Folder")
+    ls.Name = "leaderstats"
+    ls.Parent = player
+    local coins = Instance.new("IntValue")
+    coins.Name = "Coins"
+    coins.Value = 0
+    coins.Parent = ls
+    local rod = Instance.new("IntValue")
+    rod.Name = "RodQuality"
+    rod.Value = 0
+    rod.Parent = ls
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    playerState[player.UserId] = nil
+end)
+
+print("GameServer initialized.")
